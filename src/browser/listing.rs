@@ -334,10 +334,10 @@ impl Browser {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(changed) = changes.next().await {
                 let update = this.update_in(cx, |this, window, cx| {
-                    this.sizes.changed(&changed.paths);
+                    this.sizes.changed(changed.paths.iter().chain(&changed.inside));
                     if changed.items {
                         this.load(window, cx);
-                    } else if changed.deep {
+                    } else if changed.deep && fs::icloud::contains(&this.path) {
                         this.check_cloud(CLOUD_SETTLE, cx);
                     }
                     this.add_up_sizes(cx);
@@ -649,7 +649,10 @@ fn sort_tree(mut items: Vec<Item>, sort: SortKey, descending: bool, sized: &Hash
 /// The order items are shown in: folders first, then by `sort`, ties by name. Folders and apps
 /// go by their size where it's been added up, in `sized`.
 fn compare(a: &Entry, b: &Entry, sort: SortKey, descending: bool, sized: &HashMap<PathBuf, u64>) -> Ordering {
-    let size = |entry: &Entry| sized.get(&entry.path).copied().unwrap_or(entry.size);
+    let size = |entry: &Entry| match entry.folder || entry.package {
+        true => sized.get(&entry.path).copied().unwrap_or(0),
+        false => entry.size,
+    };
     let by_key = match sort {
         SortKey::Name => fs::natural_cmp(&a.name, &b.name),
         SortKey::Modified => a.modified.cmp(&b.modified),
