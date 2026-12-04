@@ -504,7 +504,7 @@ impl Browser {
             _ => None,
         };
         let size = size.unwrap_or_else(|| match entry.folder || entry.package {
-            true => "—".to_string(),
+            true => self.sizes.known.get(&entry.path).map_or("—".to_string(), |&size| fs::format_size(size)),
             false => fs::format_size(entry.size),
         });
         self.item(h_flex().id(ElementId::Name(key.clone())), ix, batch, cx)
