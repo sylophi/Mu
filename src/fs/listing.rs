@@ -2,6 +2,7 @@
 //! for changes.
 
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     fs, io,
     os::{
@@ -380,7 +381,6 @@ pub fn watch(dirs: Vec<PathBuf>, subfolders: bool, settle: Duration, executor: &
             // watched.
             let named: Vec<(PathBuf, PathBuf)> =
                 dirs.iter().map(|dir| (fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()), dir.clone())).collect();
-            let in_icloud = dirs.iter().any(|dir| icloud::contains(dir));
             let _watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 let Ok(event) = event else { return };
                 if event.kind.is_access() {
@@ -392,7 +392,7 @@ pub fn watch(dirs: Vec<PathBuf>, subfolders: bool, settle: Duration, executor: &
                         changed.add(path, &event.kind, watched, named);
                     }
                 }
-                if !changed.paths.is_empty() || (changed.deep && in_icloud) {
+                if !changed.paths.is_empty() || changed.deep {
                     tx.send_blocking(changed).ok();
                 }
             })
@@ -432,9 +432,10 @@ pub struct Changed {
     /// from, as a folder's icon shows whether it's empty. Those are the folder itself and its
     /// subfolders.
     pub paths: Vec<PathBuf>,
-    /// Whether something changed further down, in a subfolder's subfolders. Told only of iCloud's,
-    /// where it can change what's only in iCloud.
+    /// Whether something changed further down, in a subfolder's subfolders.
     pub deep: bool,
+    /// The subfolders something changed in further down, as what they hold adds up differently.
+    pub inside: HashSet<PathBuf>,
 }
 
 impl Changed {
@@ -448,6 +449,7 @@ impl Changed {
             self.paths.push(named.join(relative));
         } else {
             self.deep = true;
+            self.inside.extend(relative.components().next().map(|dir| named.join(dir)));
         }
         let came_or_went =
             matches!(kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)));
@@ -477,6 +479,7 @@ impl Changes {
             changed.items |= more.items;
             changed.deep |= more.deep;
             changed.paths.extend(more.paths);
+            changed.inside.extend(more.inside);
         }
         Some(changed)
     }

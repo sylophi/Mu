@@ -16,6 +16,7 @@ use objc2_app_kit::NSEvent;
 use super::{
     Browser,
     layout::Layout,
+    sizes::Sizes,
     view::{ROW_ICON, TILE_ICON},
 };
 use crate::{
@@ -126,9 +127,9 @@ impl Listing {
         self.items.iter().filter(|item| item.expanded).map(|item| item.entry.path.clone()).collect()
     }
 
-    /// Puts the items in the order they show in.
-    fn sort(&mut self) {
-        self.items = sort_tree(std::mem::take(&mut self.items), self.sort, self.descending);
+    /// Puts the items in the order they show in, with the folders and apps `sized` so far.
+    pub(super) fn sort(&mut self, sized: &HashMap<PathBuf, u64>) {
+        self.items = sort_tree(std::mem::take(&mut self.items), self.sort, self.descending, sized);
         self.by_key = self.items.iter().enumerate().map(|(ix, item)| (item.key.clone(), ix)).collect();
     }
 }
@@ -298,6 +299,7 @@ impl Browser {
             Some(prefetch) => (prefetch.changes, prefetch.listing),
             None => (watcher(shown_dirs(&self.path, cx), cx), self.list(self.path.clone(), window, cx)),
         };
+        self.sizes = Sizes::default();
         self.watch(changes, window, cx);
         self.load_from(listing, LISTING_WAIT, window, cx);
     }
@@ -332,11 +334,13 @@ impl Browser {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(changed) = changes.next().await {
                 let update = this.update_in(cx, |this, window, cx| {
+                    this.sizes.changed(changed.paths.iter().chain(&changed.inside));
                     if changed.items {
                         this.load(window, cx);
-                    } else if changed.deep {
+                    } else if changed.deep && fs::icloud::contains(&this.path) {
                         this.check_cloud(CLOUD_SETTLE, cx);
                     }
+                    this.add_up_sizes(cx);
                     // Like a folder given a new icon in Finder, or an app updated.
                     icons::refresh(&changed.paths, cx);
                 });
@@ -396,7 +400,7 @@ impl Browser {
         if selecting {
             self.selection.set(select);
         }
-        self.listing.sort();
+        self.listing.sort(&self.sizes.known);
         // Keeps the selection to what shows.
         self.update_visible(cx);
         self.check_cloud(Duration::ZERO, cx);
@@ -467,6 +471,8 @@ impl Browser {
             Some(layout) => layout.spots(self.listing.iter().map(|item| item.entry.name.as_ref())),
             None => Vec::new(),
         };
+        // What shows may need its size added up.
+        self.add_up_sizes(cx);
         cx.notify();
     }
 
@@ -489,7 +495,7 @@ impl Browser {
         let sort = (settings.sort, settings.descending);
         if (self.listing.sort, self.listing.descending) != sort {
             (self.listing.sort, self.listing.descending) = sort;
-            self.listing.sort();
+            self.listing.sort(&self.sizes.known);
         }
         self.update_visible(cx);
     }
@@ -527,7 +533,8 @@ fn expand(
     descending: bool,
 ) -> (Vec<Item>, Range<usize>) {
     // Sorted first, so folders expand in the order they show in.
-    let sort = |entries: &mut Vec<Entry>| entries.sort_by(|a, b| compare(a, b, sort, descending));
+    let none = HashMap::new();
+    let sort = |entries: &mut Vec<Entry>| entries.sort_by(|a, b| compare(a, b, sort, descending, &none));
     sort(&mut entries);
     let shown = |entries: &[Entry]| entries.iter().filter(|entry| show_hidden || !entry.hidden).count();
     let openable = |entries: &[Entry]| -> Vec<PathBuf> {
@@ -614,10 +621,10 @@ fn flatten(
 }
 
 /// `items` in order, each expanded folder's items sorted among themselves after it.
-fn sort_tree(mut items: Vec<Item>, sort: SortKey, descending: bool) -> Vec<Item> {
+fn sort_tree(mut items: Vec<Item>, sort: SortKey, descending: bool, sized: &HashMap<PathBuf, u64>) -> Vec<Item> {
     let Some(depth) = items.first().map(|item| item.depth) else { return items };
     if items.iter().all(|item| item.depth == depth) {
-        items.sort_by(|a, b| compare(&a.entry, &b.entry, sort, descending));
+        items.sort_by(|a, b| compare(&a.entry, &b.entry, sort, descending, sized));
         return items;
     }
     // Each item with what's under it.
@@ -628,23 +635,28 @@ fn sort_tree(mut items: Vec<Item>, sort: SortKey, descending: bool) -> Vec<Item>
             _ => groups.push(vec![item]),
         }
     }
-    groups.sort_by(|a, b| compare(&a[0].entry, &b[0].entry, sort, descending));
+    groups.sort_by(|a, b| compare(&a[0].entry, &b[0].entry, sort, descending, sized));
     groups
         .into_iter()
         .flat_map(|mut group| {
             let inside = group.split_off(1);
-            group.extend(sort_tree(inside, sort, descending));
+            group.extend(sort_tree(inside, sort, descending, sized));
             group
         })
         .collect()
 }
 
-/// The order items are shown in: folders first, then by `sort`, ties by name.
-fn compare(a: &Entry, b: &Entry, sort: SortKey, descending: bool) -> Ordering {
+/// The order items are shown in: folders first, then by `sort`, ties by name. Folders and apps
+/// go by their size where it's been added up, in `sized`.
+fn compare(a: &Entry, b: &Entry, sort: SortKey, descending: bool, sized: &HashMap<PathBuf, u64>) -> Ordering {
+    let size = |entry: &Entry| match entry.folder || entry.package {
+        true => sized.get(&entry.path).copied().unwrap_or(0),
+        false => entry.size,
+    };
     let by_key = match sort {
         SortKey::Name => fs::natural_cmp(&a.name, &b.name),
         SortKey::Modified => a.modified.cmp(&b.modified),
-        SortKey::Size => a.size.cmp(&b.size),
+        SortKey::Size => size(a).cmp(&size(b)),
         SortKey::Kind => fs::natural_cmp(&a.kind, &b.kind),
     }
     .then_with(|| fs::natural_cmp(&a.name, &b.name));
@@ -654,6 +666,7 @@ fn compare(a: &Entry, b: &Entry, sort: SortKey, descending: bool) -> Ordering {
 #[cfg(test)]
 pub(super) mod tests {
     use std::{
+        collections::HashMap,
         path::PathBuf,
         time::{Duration, SystemTime},
     };
@@ -697,7 +710,7 @@ pub(super) mod tests {
 
     /// The names of `entries` in the order `sort` puts them in.
     fn sorted(mut entries: Vec<Entry>, sort: SortKey, descending: bool) -> Vec<String> {
-        entries.sort_by(|a, b| compare(a, b, sort, descending));
+        entries.sort_by(|a, b| compare(a, b, sort, descending, &HashMap::new()));
         entries.into_iter().map(|entry| entry.name.to_string()).collect()
     }
 
@@ -717,6 +730,12 @@ pub(super) mod tests {
         assert_eq!(sorted(entries.clone(), SortKey::Size, false), ["a", "c", "b"]);
         // Ties turn around with the rest.
         assert_eq!(sorted(entries, SortKey::Size, true), ["b", "c", "a"]);
+        // Folders go by the size added up for them, among themselves.
+        let entries = vec![entry("small", true), entry("big", true), entry("file", false)];
+        let sized = HashMap::from([(PathBuf::from("/big"), 9), (PathBuf::from("/small"), 1)]);
+        let mut by_size = entries.clone();
+        by_size.sort_by(|a, b| compare(a, b, SortKey::Size, true, &sized));
+        assert_eq!(by_size.iter().map(|e| e.name.as_ref()).collect::<Vec<_>>(), ["big", "small", "file"]);
 
         let changed = |name: &str, at: Option<u64>| Entry {
             modified: at.map(|at| SystemTime::UNIX_EPOCH + Duration::from_secs(at)),
@@ -759,7 +778,7 @@ pub(super) mod tests {
         assert_eq!(fits(5), 0..6);
         // Sorted the other way, what's in each folder stays under it.
         assert_eq!(
-            keys(&sort_tree(items, SortKey::Name, true)),
+            keys(&sort_tree(items, SortKey::Name, true, &HashMap::new())),
             ["empty", "big", "b", "  b/c", "    b/c/z", "a", "  a/y", "  a/x", "file"]
         );
     }

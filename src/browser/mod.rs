@@ -6,6 +6,7 @@ mod marquee;
 mod menu;
 mod ops;
 mod selection;
+mod sizes;
 mod view;
 
 use std::{
@@ -191,6 +192,8 @@ pub struct Browser {
     /// The folders listed with something in them that's only in iCloud, as far as it's been found.
     cloud_inside: HashSet<PathBuf>,
     _check_cloud: Task<()>,
+    /// The folders' and apps' sizes, added up while it's sorted by size.
+    sizes: sizes::Sizes,
     _load: Task<()>,
     _watch: Task<()>,
     /// Watches the folders expanded in the listing along with it.
@@ -243,6 +246,7 @@ impl Browser {
             app_folders: cx.global::<Places>().app_folders.clone(),
             cloud_inside: HashSet::new(),
             _check_cloud: Task::ready(()),
+            sizes: sizes::Sizes::default(),
             _load: Task::ready(()),
             _watch: Task::ready(()),
             _watch_expanded: Task::ready(()),
