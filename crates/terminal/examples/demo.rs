@@ -29,7 +29,7 @@ fn main() {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
-            let terminal = cx.new(|cx| TerminalView::new(cwd, cx));
+            let terminal = cx.new(|cx| TerminalView::new(cwd, window, cx));
             window.focus(&terminal.focus_handle(cx), cx);
             if let Ok(command) = std::env::var("MU_DEMO_COMMAND") {
                 terminal.update(cx, |terminal, cx| terminal.send_text(&format!("{command}\r"), cx));

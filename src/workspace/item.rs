@@ -54,7 +54,7 @@ impl Item {
     pub(super) fn new(tab: Tab, window: &mut Window, cx: &mut App) -> Self {
         match tab {
             Tab::Folder(path) => Item::Folder(cx.new(|cx| Browser::new(path, window, cx))),
-            Tab::Terminal(dir) => Item::Terminal(cx.new(|cx| TerminalView::new(dir, cx))),
+            Tab::Terminal(dir) => Item::Terminal(cx.new(|cx| TerminalView::new(dir, window, cx))),
             Tab::Editor(path) => Item::Editor(cx.new(|cx| FileEditor::new(path, window, cx))),
             Tab::Untitled(dir) => Item::Editor(cx.new(|cx| FileEditor::untitled(dir, window, cx))),
             Tab::Search(root) => Item::Search(cx.new(|cx| Search::new(root, window, cx))),
