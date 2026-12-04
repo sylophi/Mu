@@ -17,6 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use alacritty_terminal::{
@@ -121,13 +122,18 @@ pub struct TerminalView {
     /// The mouse button being reported to an app in mouse mode.
     reported_button: Option<u8>,
     exited: bool,
+    /// While the terminal has the focus of the active window, what watches for a password prompt.
+    password_watch: Option<Task<()>>,
+    /// Whether it has secure keyboard entry on, for a password being typed into it.
+    secure_input: bool,
     _events: Task<()>,
+    _focus: [Subscription; 3],
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
-    pub fn new(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (events_tx, events_rx) = smol::channel::unbounded();
         let listener = Listener { events: events_tx, redraw_pending: Arc::default() };
         let redraw_pending = listener.redraw_pending.clone();
@@ -169,11 +175,14 @@ impl TerminalView {
             }
         });
 
+        let focus_handle = cx.focus_handle();
+        let focus = Self::watch_focus(&focus_handle, window, cx);
+
         Self {
             term,
             notifier,
             redraw_pending,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             pty_file,
             child,
             cwd,
@@ -183,7 +192,10 @@ impl TerminalView {
             marked_text: None,
             reported_button: None,
             exited: false,
+            password_watch: None,
+            secure_input: false,
             _events: events,
+            _focus: focus,
         }
     }
 
@@ -241,6 +253,46 @@ impl TerminalView {
         }
         let foreground = unsafe { libc::tcgetpgrp(self.pty_file.as_raw_fd()) };
         (foreground > 0).then_some(foreground)
+    }
+
+    /// Follows its tab into another window.
+    pub fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._focus = Self::watch_focus(&self.focus_handle, window, cx);
+        self.focus_changed(window, cx);
+    }
+
+    /// Focus listeners hear of the window turning inactive only as it draws next, which a hidden
+    /// window doesn't.
+    fn watch_focus(focus_handle: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> [Subscription; 3] {
+        [
+            cx.on_focus(focus_handle, window, Self::focus_changed),
+            cx.on_blur(focus_handle, window, Self::focus_changed),
+            cx.observe_window_activation(window, Self::focus_changed),
+        ]
+    }
+
+    fn focus_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.focus_handle.is_focused(window) && window.is_window_active();
+        // Output doesn't tell: a program can ask for a password before it turns echo off, and go on
+        // without a word once it turns it back on.
+        self.password_watch = focused.then(|| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(200)).await;
+                    this.update(cx, |this, _| this.update_secure_input()).ok();
+                }
+            })
+        });
+        self.update_secure_input();
+    }
+
+    /// Keeps other apps from reading a password as it's typed into the terminal.
+    fn update_secure_input(&mut self) {
+        let secure = self.password_watch.is_some() && !self.exited && reads_a_password(&self.pty_file);
+        if secure != self.secure_input {
+            self.secure_input = secure;
+            set_secure_input(secure);
+        }
     }
 
     /// Writes text to the shell as if typed.
@@ -308,6 +360,8 @@ impl TerminalView {
                 AlacEvent::ChildExit(_) | AlacEvent::Bell => {}
             }
         }
+        // Most prompts come as echo is off, and are caught here before the watch would.
+        self.update_secure_input();
         if dirty {
             cx.notify();
         }
@@ -534,6 +588,31 @@ fn pid_info<T>(pid: libc::pid_t, flavor: libc::c_int) -> Option<T> {
     (read == size).then_some(info)
 }
 
+/// Whether what runs on the PTY reads a password: a whole line, not echoed. Shells and other line
+/// editors read each key and echo it themselves, with the line discipline's line and echo both off.
+fn reads_a_password(pty: &std::fs::File) -> bool {
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    let read = unsafe { libc::tcgetattr(pty.as_raw_fd(), &mut termios) } == 0;
+    read && termios.c_lflag & libc::ICANON != 0 && termios.c_lflag & libc::ECHO == 0
+}
+
+/// Turns secure keyboard entry on or off. macOS counts these across the app, and keeps it on while
+/// any call to turn it on is unmatched.
+fn set_secure_input(on: bool) {
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn EnableSecureEventInput() -> i32;
+        fn DisableSecureEventInput() -> i32;
+    }
+    unsafe {
+        if on {
+            EnableSecureEventInput();
+        } else {
+            DisableSecureEventInput();
+        }
+    }
+}
+
 fn window_size(geometry: &Geometry) -> WindowSize {
     WindowSize {
         num_lines: geometry.lines as u16,
@@ -547,6 +626,9 @@ impl Drop for TerminalView {
     fn drop(&mut self) {
         // The event loop owns the PTY, so shutting it down hangs up the shell.
         self.notifier.0.send(Msg::Shutdown).ok();
+        if self.secure_input {
+            set_secure_input(false);
+        }
     }
 }
 
@@ -671,7 +753,7 @@ impl EntityInputHandler for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AlacEvent, Arc, Config, EventListener as _, Listener, Ordering, Term, TermSize};
+    use super::{AlacEvent, Arc, Config, EventListener as _, Listener, Ordering, Term, TermSize, reads_a_password};
     use alacritty_terminal::vte::ansi::Processor;
 
     #[test]
@@ -699,5 +781,32 @@ mod tests {
         let events: Vec<_> =
             std::iter::from_fn(|| received.try_recv().ok()).map(|event| format!("{event:?}")).collect();
         assert_eq!(events, ["Title(me@host:~/Downloads)", "IconName(~/Downloads)"]);
+    }
+
+    #[test]
+    fn a_line_read_without_echo_is_a_password() {
+        use std::{
+            os::fd::{AsRawFd as _, FromRawFd as _},
+            ptr::null_mut,
+        };
+
+        let (mut primary, mut secondary) = (0, 0);
+        let opened = unsafe { libc::openpty(&mut primary, &mut secondary, null_mut(), null_mut(), null_mut()) };
+        assert_eq!(opened, 0);
+        let (primary, secondary) =
+            unsafe { (std::fs::File::from_raw_fd(primary), std::fs::File::from_raw_fd(secondary)) };
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        let mut set = |on: libc::tcflag_t, off: libc::tcflag_t| unsafe {
+            assert_eq!(libc::tcgetattr(secondary.as_raw_fd(), &mut termios), 0);
+            termios.c_lflag = termios.c_lflag & !off | on;
+            assert_eq!(libc::tcsetattr(secondary.as_raw_fd(), libc::TCSANOW, &termios), 0);
+        };
+
+        set(libc::ICANON | libc::ECHO, 0);
+        assert!(!reads_a_password(&primary), "a plain line");
+        set(0, libc::ECHO);
+        assert!(reads_a_password(&primary), "a password");
+        set(0, libc::ICANON);
+        assert!(!reads_a_password(&primary), "a line editor");
     }
 }

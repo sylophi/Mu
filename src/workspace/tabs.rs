@@ -141,6 +141,7 @@ impl Workspace {
         match &item {
             Item::Folder(browser) => browser.update(cx, |browser, cx| browser.moved(window, cx)),
             Item::Editor(editor) => editor.update(cx, |editor, cx| editor.moved(window, cx)),
+            Item::Terminal(terminal) => terminal.update(cx, |terminal, cx| terminal.moved(window, cx)),
             _ => {}
         }
         self.insert_item(ix, item, window, cx);
